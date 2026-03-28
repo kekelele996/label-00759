@@ -93,7 +93,7 @@ public class OrderService {
             order.setUserId(userId);
             order.setMerchantId(entry.getKey());
             order.setAddress(address);
-            order.setStatus(0); // 待付款
+            order.setStatus(OrderStatus.PENDING_PAYMENT); // 待付款
             order.setDeleted(0);
             
             // 计算订单总金额并扣减库存
@@ -186,8 +186,8 @@ public class OrderService {
      */
     public boolean ship(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 1) {
-            order.setStatus(2);
+        if (order != null && order.getStatus() == OrderStatus.PENDING_SHIPMENT) {
+            order.setStatus(OrderStatus.SHIPPED);
             order.setShipTime(LocalDateTime.now());
             log.info("订单发货: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
@@ -200,8 +200,8 @@ public class OrderService {
      */
     public boolean pay(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 0) {
-            order.setStatus(1);
+        if (order != null && order.getStatus() == OrderStatus.PENDING_PAYMENT) {
+            order.setStatus(OrderStatus.PENDING_SHIPMENT);
             order.setPayTime(LocalDateTime.now());
             log.info("订单支付: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
@@ -214,8 +214,8 @@ public class OrderService {
      */
     public boolean confirm(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 2) {
-            order.setStatus(3);
+        if (order != null && order.getStatus() == OrderStatus.SHIPPED) {
+            order.setStatus(OrderStatus.COMPLETED);
             log.info("订单确认收货: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
         }
