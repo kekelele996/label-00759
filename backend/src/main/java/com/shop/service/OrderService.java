@@ -2,6 +2,7 @@ package com.shop.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.shop.common.OrderStatus;
 import com.shop.config.BusinessException;
 import com.shop.entity.*;
 import com.shop.mapper.*;
@@ -12,8 +13,8 @@ import org.springframework.transaction.annotation.Transactional;
 import cn.hutool.core.util.IdUtil;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -85,7 +86,10 @@ public class OrderService {
         Map<Long, List<Product>> merchantProducts = products.stream()
             .collect(Collectors.groupingBy(Product::getMerchantId));
         
+        // 准备批量更新的商品列表
+        List<Product> productsToUpdate = new ArrayList<>();
         Order lastOrder = null;
+        
         for (Map.Entry<Long, List<Product>> entry : merchantProducts.entrySet()) {
             // 创建订单主记录
             Order order = new Order();
@@ -93,10 +97,10 @@ public class OrderService {
             order.setUserId(userId);
             order.setMerchantId(entry.getKey());
             order.setAddress(address);
-            order.setStatus(0); // 待付款
+            order.setStatus(OrderStatus.PENDING_PAYMENT.getCode());
             order.setDeleted(0);
             
-            // 计算订单总金额并扣减库存
+            // 计算订单总金额并准备扣减库存
             BigDecimal total = BigDecimal.ZERO;
             for (Product p : entry.getValue()) {
                 int qty = qtyMap.get(p.getId());
@@ -104,7 +108,7 @@ public class OrderService {
                 
                 // 扣减库存
                 p.setStock(p.getStock() - qty);
-                productMapper.updateById(p);
+                productsToUpdate.add(p);
             }
             order.setTotalAmount(total);
             orderMapper.insert(order);
@@ -124,6 +128,14 @@ public class OrderService {
             lastOrder = order;
             log.info("订单创建成功: orderNo={}, amount={}", order.getOrderNo(), total);
         }
+        
+        // 批量更新库存
+        if (!productsToUpdate.isEmpty()) {
+            for (Product p : productsToUpdate) {
+                productMapper.updateById(p);
+            }
+        }
+        
         return lastOrder;
     }
     
@@ -153,7 +165,7 @@ public class OrderService {
         LambdaQueryWrapper<Order> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(Order::getUserId, userId).orderByDesc(Order::getCreateTime);
         Page<Order> result = orderMapper.selectPage(p, wrapper);
-        result.getRecords().forEach(this::fillOrderInfo);
+        fillOrderInfoBatch(result.getRecords());
         return result;
     }
     
@@ -165,7 +177,7 @@ public class OrderService {
         LambdaQueryWrapper<Order> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(Order::getMerchantId, merchantId).orderByDesc(Order::getCreateTime);
         Page<Order> result = orderMapper.selectPage(p, wrapper);
-        result.getRecords().forEach(this::fillOrderInfo);
+        fillOrderInfoBatch(result.getRecords());
         return result;
     }
     
@@ -186,8 +198,8 @@ public class OrderService {
      */
     public boolean ship(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 1) {
-            order.setStatus(2);
+        if (order != null && order.getStatus().equals(OrderStatus.PENDING_SHIPMENT.getCode())) {
+            order.setStatus(OrderStatus.SHIPPED.getCode());
             order.setShipTime(LocalDateTime.now());
             log.info("订单发货: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
@@ -200,8 +212,8 @@ public class OrderService {
      */
     public boolean pay(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 0) {
-            order.setStatus(1);
+        if (order != null && order.getStatus().equals(OrderStatus.PENDING_PAYMENT.getCode())) {
+            order.setStatus(OrderStatus.PENDING_SHIPMENT.getCode());
             order.setPayTime(LocalDateTime.now());
             log.info("订单支付: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
@@ -214,8 +226,8 @@ public class OrderService {
      */
     public boolean confirm(Long orderId) {
         Order order = orderMapper.selectById(orderId);
-        if (order != null && order.getStatus() == 2) {
-            order.setStatus(3);
+        if (order != null && order.getStatus().equals(OrderStatus.SHIPPED.getCode())) {
+            order.setStatus(OrderStatus.COMPLETED.getCode());
             log.info("订单确认收货: orderId={}", orderId);
             return orderMapper.updateById(order) > 0;
         }
@@ -223,8 +235,55 @@ public class OrderService {
     }
     
     /**
-     * 填充订单关联信息（订单明细、买家、商家）
+     * 批量填充订单关联信息（订单明细、买家、商家）
      */
+    private void fillOrderInfoBatch(List<Order> orders) {
+        if (orders.isEmpty()) {
+            return;
+        }
+        
+        // 批量查询所有订单ID
+        List<Long> orderIds = orders.stream().map(Order::getId).collect(Collectors.toList());
+        
+        // 批量查询订单明细
+        LambdaQueryWrapper<OrderItem> itemWrapper = new LambdaQueryWrapper<>();
+        itemWrapper.in(OrderItem::getOrderId, orderIds);
+        List<OrderItem> orderItems = orderItemMapper.selectList(itemWrapper);
+        
+        // 按订单ID分组
+        Map<Long, List<OrderItem>> itemsByOrderId = orderItems.stream()
+            .collect(Collectors.groupingBy(OrderItem::getOrderId));
+        
+        // 批量查询用户信息
+        Set<Long> userIds = new HashSet<>();
+        orders.forEach(order -> {
+            userIds.add(order.getUserId());
+            userIds.add(order.getMerchantId());
+        });
+        
+        List<User> users = userMapper.selectBatchIds(userIds);
+        Map<Long, User> userMap = users.stream()
+            .collect(Collectors.toMap(User::getId, Function.identity()));
+        
+        // 填充订单信息
+        for (Order order : orders) {
+            order.setItems(itemsByOrderId.getOrDefault(order.getId(), new ArrayList<>()));
+            User buyer = userMap.get(order.getUserId());
+            if (buyer != null) {
+                order.setUserName(buyer.getNickname());
+            }
+            User merchant = userMap.get(order.getMerchantId());
+            if (merchant != null) {
+                order.setMerchantName(merchant.getNickname());
+            }
+        }
+    }
+    
+    /**
+     * 填充订单关联信息（订单明细、买家、商家）
+     * @deprecated 使用 fillOrderInfoBatch 替代
+     */
+    @Deprecated
     private void fillOrderInfo(Order order) {
         LambdaQueryWrapper<OrderItem> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(OrderItem::getOrderId, order.getId());
