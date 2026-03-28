@@ -32,7 +32,7 @@ public class Order {
     private BigDecimal totalAmount;
     
     /** 订单状态：0-待付款 1-待发货 2-已发货 3-已完成 4-已取消 */
-    private Integer status;
+    private OrderStatus status;
     
     /** 收货地址 */
     @NotBlank(message = "收货地址不能为空")
